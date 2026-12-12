@@ -26,18 +26,18 @@ database.
 - Go 1.21 or newer to build.
 - `sqlite3` on `PATH` (or set `GOOSE_SQLITE_BIN`) for live-session detection.
   Without it, the extension falls back to `config.yaml` and emits a warning.
-- `python3` for `make install` / `make uninstall` (edits `config.yaml` in place).
 
 ## Build and install
 
 ```sh
 make build     # build/goose-providers
-make install   # copy it into goose's extension directory and register it
+make install   # copy it into goose's extension directory
 ```
 
 `make install` copies the binary to
-`~/.config/goose/extensions/goose-providers`, backs up `config.yaml`, and adds
-or updates this entry:
+`~/.config/goose/extensions/goose-providers`. Installation does not touch
+goose's configuration; register the extension by adding this entry to
+`~/.config/goose/config.yaml`:
 
 ```yaml
 extensions:
@@ -50,16 +50,16 @@ extensions:
     timeout: 300
 ```
 
-The edit is line-based: comments, ordering, and any extra keys you added to the
-entry (for example `envs`) are preserved. Start or restart a goose session
-afterwards and the `list_providers` and `list_models` tools are available.
+Start or restart a goose session afterwards and the `list_providers` and
+`list_models` tools are available. `make uninstall` removes the installed
+binary; the registration entry above needs removing by hand. Both targets
+accept `GOOSE_CONFIG_DIR`, `GOOSE_EXT_DIR`, and `GOOSE_EXT_BIN` overrides, and
+`make help` lists every target.
 
-`make uninstall` removes the entry and the installed binary. Both targets accept
-`GOOSE_CONFIG_DIR`, `GOOSE_CONFIG`, `GOOSE_EXT_DIR`, and `GOOSE_EXT_BIN`
-overrides, and `make help` lists every target.
-
-To register the extension by hand instead, add the block above to
-`~/.config/goose/config.yaml` and point `cmd` at wherever you put the binary.
+The version reported to goose comes from the build: the default is `2.0.0` and
+it can be set with `make build VERSION=1.2.3`. Testing runs through
+`make check` (format, vet, and unit tests), which is also what the CI workflow
+runs on every push and pull request.
 
 ## CLI usage
 

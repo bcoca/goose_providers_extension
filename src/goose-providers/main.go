@@ -47,12 +47,15 @@ import (
 
 const (
 	serverName             = "goose_providers"
-	serverVersion          = "2.0.0"
 	defaultProtocolVersion = "2025-06-18"
 	httpTimeout            = 8 * time.Second
 	sqliteTimeout          = 8 * time.Second
 	maxResponseBytes       = 8 << 20
 )
+
+// serverVersion is reported in --help and in the MCP initialize response; it
+// can be overridden at build time with -ldflags "-X main.serverVersion=x.y.z".
+var serverVersion = "2.0.0"
 
 // --------------------------------------------------------------------- models
 
@@ -207,7 +210,10 @@ func gooseDataDir(override string) string {
 
 // ------------------------------------------------------- minimal yaml reader
 
-// parseSimpleYAML understands only the shapes goose's config.yaml uses
+// parseSimpleYAML understands only the shapes goose's config.yaml uses:
+// top-level scalar keys and the "providers" section with scalar-valued
+// entries. Block lists such as GOOSE_SEARCH_PATHS are intentionally ignored,
+// because nothing here reads them.
 func parseSimpleYAML(text string) map[string]any {
 	root := map[string]any{}
 	providers := map[string]any{}
@@ -257,12 +263,29 @@ func parseSimpleYAML(text string) map[string]any {
 	return root
 }
 
+// stripComment removes a trailing YAML comment ("# must be preceded by
+// whitespace or start the line") while leaving "#" characters inside quoted
+// values intact.
 func stripComment(line string) string {
-	if i := strings.Index(line, " #"); i >= 0 {
-		return line[:i]
-	}
-	if strings.HasPrefix(strings.TrimSpace(line), "#") {
-		return ""
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if inSingle || inDouble {
+				continue
+			}
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return strings.TrimRight(line[:i], " \t")
+			}
+		}
 	}
 	return line
 }
@@ -408,10 +431,11 @@ func runSQLite(bin, dbPath, query string) ([]byte, error) {
 
 	// -readonly keeps us from ever touching goose's database; retry without it
 	// for builds of sqlite3 that refuse read-only access to a WAL database.
-	for _, args := range [][]string{
+	attempts := [][]string{
 		{"-readonly", "-json", dbPath, query},
 		{"-json", dbPath, query},
-	} {
+	}
+	for i, args := range attempts {
 		cmd := exec.CommandContext(ctx, bin, args...)
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
@@ -422,7 +446,7 @@ func runSQLite(bin, dbPath, query string) ([]byte, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if len(args) == 4 { // first attempt failed; try the next
+		if i < len(attempts)-1 { // read-only failed; try without it
 			continue
 		}
 		return nil, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
@@ -733,13 +757,37 @@ func listProviders(configDirOverride, dbOverride, dataDirOverride string) provid
 
 // ---------------------------------------------------------------- live models
 
+// modelsEndpoint turns a provider base URL into its OpenAI-compatible model
+// catalogue URL. A trailing /chat/completions or /models is stripped first, and
+// /v1 is only appended when the URL does not already carry a versioned path
+// segment such as /v1, /v1beta/openai or /v3.
 func modelsEndpoint(baseURL string) string {
 	b := strings.TrimRight(baseURL, "/")
 	b = strings.TrimSuffix(b, "/chat/completions")
-	if !strings.Contains(b, "/v1") {
+	b = strings.TrimSuffix(b, "/models")
+	if !hasVersionSegment(b) {
 		b += "/v1"
 	}
 	return b + "/models"
+}
+
+// hasVersionSegment reports whether any path segment of baseURL is a version
+// marker: "v" followed by a digit, e.g. "v1", "v1beta" or "v3".
+func hasVersionSegment(baseURL string) bool {
+	rest := baseURL
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	}
+	i := strings.IndexByte(rest, '/')
+	if i < 0 { // scheme://host without a path
+		return false
+	}
+	for _, seg := range strings.Split(rest[i:], "/") {
+		if len(seg) >= 2 && seg[0] == 'v' && seg[1] >= '0' && seg[1] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func providerCredential(p *customProvider) (string, error) {
@@ -806,6 +854,14 @@ func fetchLiveModels(p *customProvider) ([]modelEntry, error) {
 		return nil, fmt.Errorf("HTTP %s", resp.Status)
 	}
 
+	return parseModelsPayload(body)
+}
+
+// parseModelsPayload accepts the shapes seen in the wild for an
+// OpenAI-compatible /models response: a bare array of model ids, or an object
+// with a "data" or "models" array. Entries may be bare id strings or objects
+// keyed by id/name/model, optionally carrying a context_limit.
+func parseModelsPayload(body []byte) ([]modelEntry, error) {
 	var entries []json.RawMessage
 	var obj struct {
 		Data   []json.RawMessage `json:"data"`
@@ -1096,6 +1152,12 @@ func serve() {
 			continue
 		}
 		sendResult(id, result)
+	}
+	if err := scanner.Err(); err != nil {
+		// A clean stdin close reports nil; a real read error (for example a
+		// line longer than the buffer) would otherwise vanish silently.
+		fmt.Fprintf(os.Stderr, "%s: input: %v\n", serverName, err)
+		os.Exit(1)
 	}
 }
 
