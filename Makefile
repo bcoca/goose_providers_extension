@@ -8,6 +8,7 @@ BUILD_BIN    := $(BUILD_DIR)/$(BIN)
 VERSION      ?= 2.0.0
 
 GO     ?= go
+GOFMT   ?= gofmt
 LDFLAGS := -s -w -X main.serverVersion=$(VERSION)
 
 # goose keeps its configuration in $XDG_CONFIG_HOME/goose on every platform
@@ -17,17 +18,18 @@ GOOSE_EXT_DIR    ?= $(GOOSE_CONFIG_DIR)/extensions
 GOOSE_EXT_BIN    ?= $(GOOSE_EXT_DIR)/$(BIN)
 EXTENSION_NAME   ?= goose-providers
 
-.PHONY: all build fmt vet test check install uninstall clean help
+.PHONY: all build fmt fmt-check vet test check install uninstall clean help
 
 all: build
 
 help:
 	@echo "Targets:"
 	@echo "  build      compile $(BIN) $(VERSION) into $(BUILD_DIR)/"
-	@echo "  fmt        run gofmt over the source"
+	@echo "  fmt        run gofmt over the source (rewrites files)"
+	@echo "  fmt-check  fail if the source is not gofmt-clean"
 	@echo "  vet        run go vet"
 	@echo "  test       run go test"
-	@echo "  check      fmt + vet + test"
+	@echo "  check      fmt-check + vet + test (verify only)"
 	@echo "  install    copy the binary to goose's extension directory"
 	@echo "  uninstall  remove the installed binary"
 	@echo "  clean      remove $(BUILD_DIR)/"
@@ -46,13 +48,22 @@ build:
 fmt:
 	cd $(SRC_DIR) && $(GO) fmt ./
 
+fmt-check:
+	@cd $(SRC_DIR) && fmtcheck=$$($(GOFMT) -l .); \
+	if [ -n "$$fmtcheck" ]; then \
+		echo "gofmt required for:"; \
+		echo "$$fmtcheck"; \
+		echo "run 'make fmt' to fix"; \
+		exit 1; \
+	fi
+
 vet:
 	cd $(SRC_DIR) && $(GO) vet ./
 
 test:
 	cd $(SRC_DIR) && $(GO) test ./
 
-check: fmt vet test
+check: fmt-check vet test
 
 install: build
 	@mkdir -p "$(GOOSE_EXT_DIR)"
