@@ -1,0 +1,36 @@
+# Go build output
+/build/
+/goose-providers
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+/go.work
+/go.work.sum
+/vendor/
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*.swn
+*~
+.\#*
+\#*#
+.#*
+.history/
+*.kate-swp
+.project
+.settings/
+.classpath
+kate-syntax
+
+# OS junk
+.DS_Store
+Thumbs.db
