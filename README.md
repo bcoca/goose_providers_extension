@@ -23,7 +23,7 @@ database.
 
 ## Requirements
 
-- Go 1.21 or newer to build.
+- Go 1.26 or newer to build.
 - `sqlite3` on `PATH` (or set `GOOSE_SQLITE_BIN`) for live-session detection.
   Without it, the extension falls back to `config.yaml` and emits a warning.
 
@@ -92,10 +92,13 @@ installation or a copy of `sessions.db`.
 
 For the active provider and model, precedence is:
 
-1. `GOOSE_PROVIDER` / `GOOSE_MODEL` environment variables (explicit override).
-2. The live session row in `sessions.db` (matched via `AGENT_SESSION_ID`, or the
+1. The live session row in `sessions.db` (matched via `AGENT_SESSION_ID`, or the
    most recently updated user session when running outside goose).
+2. `GOOSE_PROVIDER` / `GOOSE_MODEL` environment variables (explicit override).
 3. `active_provider` in `config.yaml` and the provider's `model` entry.
+
+Precedence is applied independently per field: a session row with a provider
+but no cached model defers the model to `GOOSE_MODEL`, then to the config entry.
 
 Model catalogues themselves come from the provider's JSON file in
 `~/.config/goose/custom_providers/`. If a provider has no such file, the
