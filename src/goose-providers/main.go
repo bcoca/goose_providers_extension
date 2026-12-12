@@ -1,3 +1,18 @@
+// Copyright (C) 2026 Brian Coca
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, either version 3 of the License, or (at your option)
+// any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+// FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along with
+// this program. If not, see <https://www.gnu.org/licenses/>.
+
 // Command goose-providers is a single goose stdio extension that exposes the
 // models and providers goose actually has available.
 //
@@ -947,7 +962,7 @@ type toolSchema struct {
 func toolSchemas() []toolSchema {
 	return []toolSchema{
 		{
-			Name: "list_models",
+			Name:        "list_models",
 			Description: "List the models of a goose provider. Defaults to the provider and model currently active",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -965,7 +980,7 @@ func toolSchemas() []toolSchema {
 			},
 		},
 		{
-			Name: "list_providers",
+			Name:        "list_providers",
 			Description: "List the LLM providers configured in goose",
 			InputSchema: map[string]any{
 				"type":       "object",
