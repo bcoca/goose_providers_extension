@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Brian Coca
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/goose-providers/go.mod
+      - name: make check
+        run: make check
+      - name: smoke test
+        run: |
+          make build
+          ./build/goose-providers --help
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+            | ./build/goose-providers --mcp \
+            | grep -q '"name":"goose_providers"'
