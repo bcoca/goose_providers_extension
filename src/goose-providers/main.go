@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -425,15 +426,30 @@ func escapeSQL(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
+// immutableURI renders path as a file: URI with immutable=1, percent-encoding
+// everything the query part would otherwise break on. Immutable handles need
+// no locking and never write, but they do not see an uncheckpointed WAL.
+func immutableURI(path string) string {
+	p := filepath.ToSlash(path)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(p, "/") {
+		p = "/" + p // C:/... -> /C:/...
+	}
+	return (&url.URL{Scheme: "file", Path: p, RawQuery: "immutable=1"}).String()
+}
+
 func runSQLite(bin, dbPath, query string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), sqliteTimeout)
 	defer cancel()
 
-	// -readonly keeps us from ever touching goose's database; retry without it
-	// for builds of sqlite3 that refuse read-only access to a WAL database.
+	// Both attempts are read-only; goose's database is never opened for
+	// writing. The first works for regular files and for WAL databases whose
+	// -shm sidecar is readable. The fallback uses an immutable handle, which
+	// needs no locking of any kind, at the cost of not seeing data that is
+	// still only in a hot WAL -- the correct trade to keep the tool from
+	// touching goose's files.
 	attempts := [][]string{
 		{"-readonly", "-json", dbPath, query},
-		{"-json", dbPath, query},
+		{"-readonly", "-json", immutableURI(dbPath), query},
 	}
 	for i, args := range attempts {
 		cmd := exec.CommandContext(ctx, bin, args...)
@@ -446,7 +462,7 @@ func runSQLite(bin, dbPath, query string) ([]byte, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if i < len(attempts)-1 { // read-only failed; try without it
+		if i < len(attempts)-1 { // plain read-only failed; retry as immutable read-only
 			continue
 		}
 		return nil, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
@@ -470,7 +486,7 @@ func loadSessionState(dbOverride string) sessionState {
 		bin = "sqlite3"
 	}
 	if _, err := exec.LookPath(bin); err != nil {
-		st.Warnings = append(st.Warnings, "sqlite3 not found; cannot read the live session, falling back to config.yaml")
+		st.Warnings = append(st.Warnings, "sqlite3 not found; cannot read the live session, falling back to the environment override or config.yaml")
 		return st
 	}
 
@@ -522,31 +538,29 @@ func loadSessionState(dbOverride string) sessionState {
 	return st
 }
 
-// resolveActive: prefer the live session selection, then an explicit environment override, then config.yaml.
+// resolveActive applies the precedence live session -> GOOSE_PROVIDER/GOOSE_MODEL
+// environment override -> config.yaml, independently for provider and model.
 func resolveActive(c *configData, s *sessionState) (provider, model, source string, usedSession bool, warnings []string) {
-	// An explicit GOOSE_PROVIDER for this process is a deliberate override.
-	if c.EnvProvider != "" {
-		provider = c.EnvProvider
-		source = "GOOSE_PROVIDER environment override"
-	} else if s.Found && s.Provider != "" {
+	switch {
+	case s.Found && s.Provider != "":
 		provider = s.Provider
 		source = "live session " + s.ID
 		usedSession = true
-	} else {
+	case c.EnvProvider != "":
+		provider = c.EnvProvider
+		source = "GOOSE_PROVIDER environment override"
+	default:
 		provider = c.ActiveProvider
 		source = "config.yaml active_provider"
 	}
 
-	if usedSession {
+	switch {
+	case usedSession && s.Model != "":
 		model = s.Model
-		if model == "" {
-			model = providerModel(c, provider)
-		}
-	} else {
-		model = providerModel(c, provider)
-	}
-	if c.EnvModel != "" {
+	case c.EnvModel != "":
 		model = c.EnvModel
+	default:
+		model = providerModel(c, provider)
 	}
 	if provider == "" {
 		warnings = append(warnings, "no active provider found: start a goose session or set active_provider in config.yaml")

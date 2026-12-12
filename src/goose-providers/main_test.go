@@ -108,16 +108,31 @@ func TestResolveActive(t *testing.T) {
 		t.Errorf("live session: got (%q,%q,%q,%v,%v), want (openai,gpt-x,live session 42,true,[])", p, m, src, used, warn)
 	}
 
-	// An explicit GOOSE_PROVIDER beats the live session.
+	// The live session also beats an explicit GOOSE_PROVIDER/GOOSE_MODEL override.
 	cfg.EnvProvider, cfg.EnvModel = "override", "ov-model"
 	p, m, src, used, warn = resolveActive(cfg, liveSession())
+	if p != "openai" || m != "gpt-x" || !used || src != "live session 42" || len(warn) != 0 {
+		t.Errorf("live session over env override: got (%q,%q,%q,%v,%v), want (openai,gpt-x,live session 42,true,[])", p, m, src, used, warn)
+	}
+	// A session without a cached model defers to the env override, then config.
+	s := liveSession()
+	s.Model = ""
+	_, m, _, _, _ = resolveActive(cfg, s)
+	if m != "ov-model" {
+		t.Errorf("session model fallback = %q, want ov-model (env override)", m)
+	}
+	cfg.EnvProvider, cfg.EnvModel = "", ""
+
+	// Without a session, GOOSE_PROVIDER beats config.yaml.
+	cfg.EnvProvider, cfg.EnvModel = "override", "ov-model"
+	p, m, src, used, warn = resolveActive(cfg, &sessionState{})
 	if p != "override" || m != "ov-model" || used || src != "GOOSE_PROVIDER environment override" || len(warn) != 0 {
-		t.Errorf("env override: got (%q,%q,%q,%v,%v)", p, m, src, used, warn)
+		t.Errorf("env override: got (%q,%q,%q,%v,%v), want (override,ov-model,GOOSE_PROVIDER environment override,false,[])", p, m, src, used, warn)
 	}
 	cfg.EnvProvider, cfg.EnvModel = "", ""
 
 	// A session without a cached model falls back to the config entry.
-	s := liveSession()
+	s = liveSession()
 	s.Model = ""
 	_, m, _, _, _ = resolveActive(cfg, s)
 	if m != "gpt-x" {
