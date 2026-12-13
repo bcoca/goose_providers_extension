@@ -4,7 +4,13 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -182,5 +188,236 @@ func TestParseModelsPayload(t *testing.T) {
 	}
 	if got, err := parseModelsPayload([]byte(`}{`)); err == nil {
 		t.Errorf("garbage = %v, want error", got)
+	}
+}
+
+// ------------------------------------------------------------- live listing
+
+// providerEnvKeys are every variable resolveLiveProvider consults; tests blank
+// them so the developer's own goose setup cannot change the outcome.
+var providerEnvKeys = []string{
+	"LMSTUDIO_HOST", "OLLAMA_HOST", "OPENAI_HOST", "GOOSE_PROVIDER__HOST",
+}
+
+// newModelsServer serves an OpenAI-compatible /models payload for ids and fails
+// the test if any other path is requested.
+func newModelsServer(t *testing.T, ids ...string) *httptest.Server {
+	t.Helper()
+	data := make([]map[string]string, 0, len(ids))
+	for _, id := range ids {
+		data = append(data, map[string]string{"id": id})
+	}
+	body, err := json.Marshal(map[string]any{"data": data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("requested %s, want /v1/models", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+}
+
+// writeCustomProvider writes one custom_providers/<name>.json entry into dir.
+func writeCustomProvider(t *testing.T, dir, name, body string) {
+	t.Helper()
+	cpDir := filepath.Join(dir, "custom_providers")
+	if err := os.MkdirAll(cpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cpDir, name+".json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func modelNames(models []modelEntry) []string {
+	names := make([]string, 0, len(models))
+	for _, m := range models {
+		names = append(names, m.Name)
+	}
+	return names
+}
+
+// clearProviderEnv keeps a test independent of the machine it runs on.
+func clearProviderEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range append(providerEnvKeys, "GOOSE_PROVIDER", "GOOSE_MODEL") {
+		t.Setenv(key, "")
+	}
+}
+
+func TestResolveLiveProvider(t *testing.T) {
+	custom := map[string]*customProvider{
+		"enmaas": {Name: "enmaas", Engine: "openai", BaseURL: "https://custom.example/v1", APIKeyEnv: "ENMAAS_KEY"},
+	}
+	cases := []struct {
+		name     string
+		env      map[string]string
+		root     map[string]any
+		custom   map[string]*customProvider
+		provider string
+		active   bool
+		wantURL  string
+		wantKey  string
+	}{
+		{
+			name:     "custom provider entry wins",
+			provider: "enmaas",
+			wantURL:  "https://custom.example/v1",
+			wantKey:  "ENMAAS_KEY",
+		},
+		{
+			name:     "custom entry beats the builtin host variable",
+			env:      map[string]string{"LMSTUDIO_HOST": "http://env:1234"},
+			custom:   map[string]*customProvider{"lmstudio": {Name: "lmstudio", BaseURL: "http://mine:9999"}},
+			provider: "lmstudio",
+			wantURL:  "http://mine:9999",
+		},
+		{
+			name:     "custom entry without a base_url falls back to the builtin default",
+			custom:   map[string]*customProvider{"lmstudio": {Name: "lmstudio"}},
+			provider: "lmstudio",
+			wantURL:  "http://localhost:1234",
+		},
+		{
+			name:     "environment beats config.yaml",
+			env:      map[string]string{"LMSTUDIO_HOST": "http://env:1234"},
+			root:     map[string]any{"LMSTUDIO_HOST": "http://config:1234"},
+			provider: "lmstudio",
+			wantURL:  "http://env:1234",
+		},
+		{
+			name:     "config.yaml beats the documented default",
+			root:     map[string]any{"LMSTUDIO_HOST": "http://config:1234"},
+			provider: "lmstudio",
+			wantURL:  "http://config:1234",
+		},
+		{
+			name:     "documented default is the last resort",
+			provider: "lmstudio",
+			wantURL:  "http://localhost:1234",
+		},
+		{
+			name:     "builtin lookup ignores provider name case",
+			provider: "LMStudio",
+			wantURL:  "http://localhost:1234",
+		},
+		{
+			name:     "openai default keeps its credential variable",
+			provider: "openai",
+			wantURL:  "https://api.openai.com",
+			wantKey:  "OPENAI_API_KEY",
+		},
+		{
+			name:     "ollama variable is honoured",
+			env:      map[string]string{"OLLAMA_HOST": "http://ollama:11434"},
+			provider: "ollama",
+			wantURL:  "http://ollama:11434",
+		},
+		{
+			name:     "ollama has no documented default to guess",
+			provider: "ollama",
+			wantURL:  "",
+		},
+		{
+			name:     "generic host override applies to the active provider",
+			root:     map[string]any{"GOOSE_PROVIDER__HOST": "https://gateway.example"},
+			provider: "unknown-provider",
+			active:   true,
+			wantURL:  "https://gateway.example",
+		},
+		{
+			name:     "generic host override does not leak to other providers",
+			root:     map[string]any{"GOOSE_PROVIDER__HOST": "https://gateway.example"},
+			provider: "unknown-provider",
+			wantURL:  "",
+		},
+		{
+			name:     "unknown provider without any variable has no endpoint",
+			provider: "openrouter",
+			wantURL:  "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			providers := custom
+			if tc.custom != nil {
+				providers = tc.custom
+			}
+			got := resolveLiveProvider(tc.provider, providers, &configData{Root: tc.root}, tc.active)
+			if got.BaseURL != tc.wantURL {
+				t.Errorf("BaseURL = %q, want %q", got.BaseURL, tc.wantURL)
+			}
+			if got.APIKeyEnv != tc.wantKey {
+				t.Errorf("APIKeyEnv = %q, want %q", got.APIKeyEnv, tc.wantKey)
+			}
+		})
+	}
+}
+
+// TestListModelsLiveCustomProvider is the regression guard for the shadowed
+// provider lookup that silently disabled --live for custom providers.
+func TestListModelsLiveCustomProvider(t *testing.T) {
+	clearProviderEnv(t)
+	srv := newModelsServer(t, "live-model")
+	defer srv.Close()
+	dir := t.TempDir()
+	writeCustomProvider(t, dir, "myprov", `{"name":"myprov","base_url":"`+srv.URL+`","models":[{"name":"static-model"}]}`)
+
+	res := listModels("myprov", true, dir, filepath.Join(dir, "none.db"), "")
+	if got, want := modelNames(res.Models), []string{"static-model", "live-model"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("models = %v, want %v", got, want)
+	}
+	if want := "+ live " + srv.URL + "/v1/models"; !strings.Contains(res.Source, want) {
+		t.Errorf("source = %q, want it to contain %q", res.Source, want)
+	}
+}
+
+// TestListModelsLiveBuiltinProvider covers a provider goose ships with but the
+// user never put in custom_providers: the endpoint comes from the host
+// variable, and the live list replaces the "no custom_providers entry" note.
+func TestListModelsLiveBuiltinProvider(t *testing.T) {
+	clearProviderEnv(t)
+	srv := newModelsServer(t, "google/gemma-4-e4b", "ibm/granite-4-h-tiny")
+	defer srv.Close()
+	t.Setenv("LMSTUDIO_HOST", srv.URL)
+
+	res := listModels("lmstudio", true, t.TempDir(), filepath.Join(t.TempDir(), "none.db"), "")
+	if got, want := modelNames(res.Models), []string{"google/gemma-4-e4b", "ibm/granite-4-h-tiny"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("models = %v, want %v", got, want)
+	}
+	if want := "+ live " + srv.URL + "/v1/models"; !strings.Contains(res.Source, want) {
+		t.Errorf("source = %q, want it to contain %q", res.Source, want)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "no custom_providers entry") || strings.Contains(w, "no base_url") {
+			t.Errorf("unexpected warning after a successful live query: %q", w)
+		}
+	}
+}
+
+// TestListModelsLiveBuiltinFailureIsReported keeps an unreachable builtin
+// endpoint a warning instead of silence: the message must name the URL that was
+// tried, so a wrong LMSTUDIO_HOST is diagnosable.
+func TestListModelsLiveBuiltinFailureIsReported(t *testing.T) {
+	clearProviderEnv(t)
+	// 127.0.0.1:1 refuses connections quickly and is never a real provider.
+	t.Setenv("LMSTUDIO_HOST", "http://127.0.0.1:1")
+
+	res := listModels("lmstudio", true, t.TempDir(), filepath.Join(t.TempDir(), "none.db"), "")
+	warned := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "live query via http://127.0.0.1:1/v1/models failed:") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Errorf("warnings = %v, want a live-query failure for the configured endpoint", res.Warnings)
 	}
 }

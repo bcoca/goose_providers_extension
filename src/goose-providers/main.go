@@ -114,7 +114,11 @@ type configData struct {
 	EnvProvider    string
 	EnvModel       string
 	Providers      map[string]map[string]any
-	Warnings       []string
+	// Root holds every root-level scalar in config.yaml. goose reads provider
+	// host variables such as OLLAMA_HOST from here as well as from the
+	// environment, so live endpoint discovery needs the same values.
+	Root     map[string]any
+	Warnings []string
 }
 
 // customProvider is one JSON file from goose's custom_providers directory.
@@ -340,6 +344,7 @@ func loadConfig(dir string) *configData {
 		return c
 	}
 	root := parseSimpleYAML(string(data))
+	c.Root = root
 	if v, ok := root["active_provider"].(string); ok {
 		c.ActiveProvider = v
 	}
@@ -617,6 +622,7 @@ func listModels(providerArg string, live bool, configDirOverride, dbOverride, da
 
 	info := findCustom(custom, provider)
 	seen := map[string]int{}
+	catalogueNote := ""
 	if info != nil {
 		res.Source = "custom provider " + info.Path
 		for _, m := range info.Models {
@@ -628,19 +634,23 @@ func listModels(providerArg string, live bool, configDirOverride, dbOverride, da
 		}
 	} else {
 		res.Source = "config.yaml only (provider has no custom_providers entry)"
-		warnings = append(warnings, fmt.Sprintf("'%s' has no custom_providers entry; its model catalogue lives inside goose", provider))
+		catalogueNote = fmt.Sprintf("'%s' has no custom_providers entry; its model catalogue lives inside goose", provider)
 	}
 
+	liveOK := false
 	if live {
-		if info == nil || info.BaseURL == "" {
+		liveInfo := resolveLiveProvider(provider, custom, c, isActive)
+		switch {
+		case liveInfo.BaseURL == "":
 			warnings = append(warnings, fmt.Sprintf("no base_url for provider '%s'; cannot query a models endpoint", provider))
-		} else if strings.EqualFold(info.Engine, "anthropic") {
+		case strings.EqualFold(liveInfo.Engine, "anthropic"):
 			warnings = append(warnings, "live listing for anthropic-compatible providers is not implemented")
-		} else {
-			fetched, err := fetchLiveModels(info)
+		default:
+			fetched, err := fetchLiveModels(liveInfo)
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("live query via %s failed: %v", modelsEndpoint(info.BaseURL), err))
+				warnings = append(warnings, fmt.Sprintf("live query via %s failed: %v", modelsEndpoint(liveInfo.BaseURL), err))
 			} else {
+				liveOK = true
 				for _, m := range fetched {
 					if _, ok := seen[m.Name]; ok {
 						continue
@@ -648,9 +658,14 @@ func listModels(providerArg string, live bool, configDirOverride, dbOverride, da
 					seen[m.Name] = len(res.Models)
 					res.Models = append(res.Models, m)
 				}
-				res.Source = res.Source + " + live " + modelsEndpoint(info.BaseURL)
+				res.Source = res.Source + " + live " + modelsEndpoint(liveInfo.BaseURL)
 			}
 		}
+	}
+	// A successful live query replaces the "catalogue lives inside goose" note
+	// for built-in providers, so do not claim the catalogue is unavailable.
+	if catalogueNote != "" && !liveOK {
+		warnings = append(warnings, catalogueNote)
 	}
 
 	if isActive && targetModel != "" {
@@ -770,6 +785,85 @@ func listProviders(configDirOverride, dbOverride, dataDirOverride string) provid
 }
 
 // ---------------------------------------------------------------- live models
+
+// builtinProvider is what goose knows about a provider it ships with: the host
+// variables goose honours for its endpoint, the endpoint goose falls back to
+// when none is set, and the credential variable used for a /models request.
+// Only endpoints and defaults documented in goose's provider docs are listed;
+// any other provider is still reachable with --live through a custom_providers
+// entry, a <NAME>_HOST variable or GOOSE_PROVIDER__HOST.
+type builtinProvider struct {
+	HostEnv   []string // endpoint variables, most specific first
+	Default   string   // endpoint used when no variable is set
+	APIKeyEnv string   // credential variable, if one is documented
+	Engine    string   // wire flavour; "" and "openai" are OpenAI-compatible
+}
+
+var builtinProviders = map[string]builtinProvider{
+	// Local servers live on fixed ports unless goose is told otherwise.
+	"lmstudio": {HostEnv: []string{"LMSTUDIO_HOST"}, Default: "http://localhost:1234"},
+	// OLLAMA_HOST has no documented default, so an unset value is reported
+	// rather than guessed.
+	"ollama": {HostEnv: []string{"OLLAMA_HOST"}},
+	"openai": {
+		HostEnv:   []string{"OPENAI_HOST"},
+		Default:   "https://api.openai.com",
+		APIKeyEnv: "OPENAI_API_KEY",
+	},
+}
+
+// builtinProviderFor looks a provider up case-insensitively, the same way
+// findCustom treats provider names.
+func builtinProviderFor(name string) (builtinProvider, bool) {
+	b, ok := builtinProviders[strings.ToLower(name)]
+	return b, ok
+}
+
+// hostValue resolves one host variable the way goose does: the process
+// environment wins over config.yaml, which wins over built-in defaults.
+func hostValue(c *configData, key string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return getString(c.Root, key)
+}
+
+// resolveLiveProvider describes the endpoint a --live query should hit. It
+// covers the providers goose ships with, not just custom_providers entries:
+//
+//  1. an explicit custom_providers/<name>.json entry, which carries the
+//     endpoint, wire flavour and credentials for that provider;
+//  2. the provider's documented host variable, from the environment first and
+//     then from config.yaml;
+//  3. GOOSE_PROVIDER__HOST, the generic endpoint override, for the active
+//     provider only;
+//  4. the provider's documented default endpoint.
+//
+// The returned provider has an empty BaseURL when nothing supplied one, which
+// the caller reports as a warning.
+func resolveLiveProvider(name string, custom map[string]*customProvider, c *configData, active bool) *customProvider {
+	if info := findCustom(custom, name); info != nil && info.BaseURL != "" {
+		return info
+	}
+	b, known := builtinProviderFor(name)
+	p := &customProvider{Name: name, Engine: b.Engine, APIKeyEnv: b.APIKeyEnv}
+	for _, key := range b.HostEnv {
+		if v := hostValue(c, key); v != "" {
+			p.BaseURL = v
+			return p
+		}
+	}
+	if active {
+		if v := hostValue(c, "GOOSE_PROVIDER__HOST"); v != "" {
+			p.BaseURL = v
+			return p
+		}
+	}
+	if known {
+		p.BaseURL = b.Default
+	}
+	return p
+}
 
 // modelsEndpoint turns a provider base URL into its OpenAI-compatible model
 // catalogue URL. A trailing /chat/completions or /models is stripped first, and
