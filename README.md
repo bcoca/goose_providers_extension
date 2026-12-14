@@ -57,7 +57,7 @@ binary; the registration entry above needs removing by hand. Both targets
 accept `GOOSE_CONFIG_DIR`, `GOOSE_EXT_DIR`, and `GOOSE_EXT_BIN` overrides, and
 `make help` lists every target.
 
-The version reported to goose comes from the build: the default is `2.0.0` and
+The version reported to goose comes from the build: the default is `1.0.0` and
 it can be set with `make build VERSION=1.2.3`. Testing runs through
 `make check` (format, vet, and unit tests), which is also what the CI workflow
 runs on every push and pull request.

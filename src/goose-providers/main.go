@@ -56,7 +56,7 @@ const (
 
 // serverVersion is reported in --help and in the MCP initialize response; it
 // can be overridden at build time with -ldflags "-X main.serverVersion=x.y.z".
-var serverVersion = "2.0.0"
+var serverVersion = "1.0.0"
 
 // --------------------------------------------------------------------- models
 

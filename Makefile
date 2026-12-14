@@ -5,7 +5,7 @@ BIN          := goose-providers
 SRC_DIR      := src/goose-providers
 BUILD_DIR    := build
 BUILD_BIN    := $(BUILD_DIR)/$(BIN)
-VERSION      ?= 2.0.0
+VERSION      ?= 1.0.0
 
 GO     ?= go
 GOFMT   ?= gofmt
